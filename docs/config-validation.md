@@ -37,6 +37,24 @@ nix develop --command cargo test --features gui
 
 These checks cover validation before I/O, failed/malformed reads without writes,
 untouched-byte preservation in all supported layers, partial lighting, config
-round trips, and the GUI colour picker's HSV/RGB conversions. The custom-light setter also checks RGB and settings read-back on hardware;
-read-back alone does not prove the physical LEDs display the colour. Applying keymaps and
-lighting is not an atomic transaction across separate HID commands.
+round trips, the GUI's Reload/profile/Apply behaviour, and its colour picker's HSV/RGB
+conversions. They use fakes and never open the keyboard. The custom-light setter also
+checks RGB and settings read-back on hardware; read-back alone does not prove the
+physical LEDs display the colour. Applying keymaps and lighting is not an atomic
+transaction across separate HID commands.
+
+## Reload, profiles and Apply in the GUI
+
+A file says nothing about what the keyboard holds, so loading one never marks it as
+applied. Apply reads the keymap and custom colours back from the keyboard, sends only
+the parts that differ, and reports what was sent if a later part fails. Pressing Apply
+again then sends the rest.
+
+- Reload, Default and the named profiles all replace every unsaved edit, including the
+  lighting effect. If the file names an effect it stays "not applied" until Apply; if not,
+  the keyboard's current effect is shown.
+- A file that cannot be loaded changes nothing, and the current profile stays selected.
+  Default falls back to the bundled layout only when the default config does not exist.
+- Writing per-key colours switches the keyboard to Custom, and the GUI then shows Custom
+  unless another effect was chosen.
+- Only the Normal layer is sent. Fn-layer keys in a file are reported as not sent.
