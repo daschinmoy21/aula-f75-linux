@@ -63,8 +63,24 @@ impl super::DeviceDriver for AulaF75Driver {
     }
 }
 
+/// Raw feature-report exchange. The keyboard in production, a fake in tests.
+trait Transport: Send {
+    fn send(&self, report: &[u8]) -> Result<()>;
+    fn receive(&self, buffer: &mut [u8]) -> Result<usize>;
+}
+
+impl Transport for HidDevice {
+    fn send(&self, report: &[u8]) -> Result<()> {
+        Ok(self.send_feature_report(report)?)
+    }
+
+    fn receive(&self, buffer: &mut [u8]) -> Result<usize> {
+        Ok(self.get_feature_report(buffer)?)
+    }
+}
+
 pub struct AulaF75 {
-    device: Mutex<HidDevice>,
+    device: Mutex<Box<dyn Transport>>,
 }
 
 impl super::Device for AulaF75 {
@@ -170,7 +186,7 @@ impl AulaF75 {
             .context("Failed to open vendor HID interface")?;
 
         Ok(Self {
-            device: Mutex::new(device),
+            device: Mutex::new(Box::new(device)),
         })
     }
 
@@ -178,7 +194,7 @@ impl AulaF75 {
         let device = self.device.lock().unwrap();
         log::trace!("Sending feature report: {} bytes", framed_packet.len());
         device
-            .send_feature_report(framed_packet)
+            .send(framed_packet)
             .context("Failed to send feature report")?;
         Ok(())
     }
@@ -188,7 +204,7 @@ impl AulaF75 {
         let mut buffer = vec![REPORT_ID_RX; SEND_PAYLOAD_LENGTH + 1];
 
         let size = device
-            .get_feature_report(&mut buffer)
+            .receive(&mut buffer)
             .context("Failed to receive feature report")?;
 
         if size == 0 {
@@ -398,8 +414,14 @@ impl AulaF75 {
         cmd[1] = layer;
         let tx = Self::frame_packet(&cmd);
         self.hid_send(&tx)?;
+        thread::sleep(Duration::from_millis(20));
         let rx = self.hid_receive()?;
 
+        // set_keys writes this map back, so a reply to another request must not pass for it.
+        anyhow::ensure!(
+            rx.get(..5) == Some(cmd[..5].as_ref()),
+            "Unexpected keymap response header"
+        );
         if rx.len() != PAYLOAD_LENGTH_KEYS - 1 {
             bail!("Unexpected get_keys response len");
         }
@@ -747,6 +769,7 @@ fn set_custom_light_with(
 mod tests {
     use super::*;
     use crate::types::Color;
+    use std::sync::Arc;
 
     #[test]
     fn global_reaction_colour_preserves_speed_brightness_and_other_bytes() {
@@ -822,6 +845,143 @@ mod tests {
         assert_eq!(&raw[11..], &original[11..]);
         patch_light_mode(&mut raw, Effect::Reaction);
         assert_eq!(&raw[9..11], &[0, 12]);
+    }
+
+    /// The keyboard's side of the protocol: answers reads, stores writes and logs every report.
+    struct FakeKeyboard {
+        reports: Vec<Vec<u8>>,
+        keymap: Vec<u8>,
+        lights: Vec<u8>,
+        settings: Vec<u8>,
+        reply: Vec<u8>,
+        /// Replaces the first bytes of keymap replies, as a stale or misrouted reply would.
+        keymap_header: Option<[u8; 5]>,
+    }
+
+    impl FakeKeyboard {
+        fn connect() -> (Arc<Mutex<Self>>, AulaF75) {
+            let fake = Arc::new(Mutex::new(Self {
+                reports: Vec::new(),
+                keymap: (0..KEYMAP_BYTES).map(|i| (i % 251) as u8).collect(),
+                lights: (0..LIGHT_BYTES).map(|i| (i % 241) as u8).collect(),
+                settings: (0..PAYLOAD_LENGTH_BASIC_INFO).map(|i| i as u8).collect(),
+                reply: Vec::new(),
+                keymap_header: None,
+            }));
+            let driver = AulaF75 {
+                device: Mutex::new(Box::new(fake.clone())),
+            };
+            (fake, driver)
+        }
+
+        fn commands(&self) -> Vec<u8> {
+            self.reports.iter().map(|r| r[1]).collect()
+        }
+    }
+
+    impl Transport for Arc<Mutex<FakeKeyboard>> {
+        fn send(&self, report: &[u8]) -> Result<()> {
+            let mut kb = self.lock().unwrap();
+            assert_eq!((report.len(), report[0]), (520, REPORT_ID_TX));
+            kb.reports.push(report.to_vec());
+            let data = match report[1] {
+                0x83 => kb.keymap.clone(),
+                0x84 => kb.settings.clone(),
+                0x86 => kb.lights.clone(),
+                command => {
+                    match command {
+                        0x03 => kb.keymap = report[8..8 + KEYMAP_BYTES].to_vec(),
+                        0x04 => kb.settings = report[8..8 + PAYLOAD_LENGTH_BASIC_INFO].to_vec(),
+                        0x06 => kb.lights = report[8..8 + LIGHT_BYTES].to_vec(),
+                        _ => panic!("unexpected command {command:#x}"),
+                    }
+                    return Ok(());
+                }
+            };
+            kb.reply = [&report[..8], &data].concat();
+            if let (0x83, Some(header)) = (report[1], kb.keymap_header) {
+                kb.reply[1..6].copy_from_slice(&header);
+            }
+            Ok(())
+        }
+
+        fn receive(&self, buffer: &mut [u8]) -> Result<usize> {
+            let reply = std::mem::take(&mut self.lock().unwrap().reply);
+            buffer[..reply.len()].copy_from_slice(&reply);
+            Ok(reply.len())
+        }
+    }
+
+    #[test]
+    fn invalid_configs_send_nothing_to_the_keyboard() {
+        let valid = key(KeyLayer::Normal);
+        for bad in [
+            Key {
+                value: "0xnope".into(),
+                ..valid.clone()
+            },
+            Key {
+                pos: 2,
+                ..valid.clone()
+            },
+            Key {
+                pos: KEYMAP_BYTES,
+                ..valid.clone()
+            },
+            Key {
+                light_pos: 126,
+                ..valid.clone()
+            },
+            Key {
+                key_type: KeyType::Macro,
+                ..valid.clone()
+            },
+            // Same slot as the valid key.
+            valid.clone(),
+        ] {
+            let (fake, driver) = FakeKeyboard::connect();
+            let keys = [valid.clone(), bad];
+            assert!(driver.set_keys(KeyLayer::Normal, &keys).is_err());
+            assert!(driver.set_custom_light(&keys).is_err());
+            assert_eq!(fake.lock().unwrap().commands(), []);
+        }
+    }
+
+    #[test]
+    fn replies_to_other_requests_are_not_written_back_as_the_keymap() {
+        for header in [
+            [0; 5],
+            [0x86, 0, 0, 1, 0], // custom lighting
+            [0x83, 1, 0, 1, 0], // Fn layer
+        ] {
+            let (fake, driver) = FakeKeyboard::connect();
+            fake.lock().unwrap().keymap_header = Some(header);
+            let error = driver
+                .set_keys(KeyLayer::Normal, &[key(KeyLayer::Normal)])
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("refusing to write"));
+            // Only the read request went out.
+            assert_eq!(fake.lock().unwrap().commands(), [0x83]);
+        }
+    }
+
+    #[test]
+    fn applying_one_key_leaves_the_rest_of_the_keyboard_alone() {
+        let (fake, driver) = FakeKeyboard::connect();
+        let (mut keymap, mut lights, mut settings) = {
+            let kb = fake.lock().unwrap();
+            (kb.keymap.clone(), kb.lights.clone(), kb.settings.clone())
+        };
+        let keys = [key(KeyLayer::Normal)];
+        driver.set_keys(KeyLayer::Normal, &keys).unwrap();
+        driver.set_custom_light(&keys).unwrap();
+        keymap[500..].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        (lights[125], lights[251], lights[377]) = (10, 20, 30);
+        (settings[9], settings[10]) = (1, 21);
+        let kb = fake.lock().unwrap();
+        assert_eq!(kb.keymap, keymap);
+        assert_eq!(kb.lights, lights);
+        assert_eq!(kb.settings, settings);
     }
 
     #[test]

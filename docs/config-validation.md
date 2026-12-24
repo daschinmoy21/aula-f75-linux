@@ -18,7 +18,9 @@ belongs to a different layer from the one being written.
   This validates the numeric range, not the observed behaviour of unverified modes.
 
 The driver reads the current target layer before writing and requires exactly 504
-keymap bytes. Failed or malformed reads abort without sending a set command. It
+keymap bytes, in a reply whose header names the keymap command and the requested
+layer. Failed or malformed reads, and replies to some other request, abort without
+sending a set command. It
 patches only the requested four-byte slots and retains every other byte of the map.
 Custom lighting follows the same read/patch/write procedure for its 384-byte block,
 retaining untouched RGB slots and the six reserved bytes after the channel planes.
