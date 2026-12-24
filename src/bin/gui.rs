@@ -1,9 +1,6 @@
 //! GPUI configurator: click a key, pick its function and colour, then apply to the keyboard.
-use aula_f75::types::{Color, Effect, EffectColor, Key, KeyLayer};
-use aula_f75::{
-    DEFAULT_CONFIG, connect, parse_config, parse_profile, serialize_profile_with_color,
-    validate_keys,
-};
+use aula_f75::types::{Color, Effect};
+use aula_f75::{DEFAULT_CONFIG, connect};
 use gpui::{
     App, Application, BoxShadow, Context, FocusHandle, Hsla, KeyDownEvent, Window, WindowOptions,
     div, point, prelude::*, px, rgb,
@@ -18,6 +15,9 @@ const FUNCTION_ROW_GAP: f32 = 0.3;
 #[path = "gui/color_picker.rs"]
 mod color_picker;
 use color_picker::ColorPicker;
+#[path = "gui/session.rs"]
+mod session;
+use session::Session;
 
 const FINNISH_ANSI: &str = include_str!("../../examples/finnish-ansi.toml");
 
@@ -362,113 +362,36 @@ fn preview(effect: Effect, x: f32, y: f32, t: f32, base: (u8, u8, u8)) -> (u8, u
 }
 
 struct Configurator {
-    keys: Vec<Key>,
-    selected: Option<usize>,
-    path: PathBuf,
-    battery: Option<(u8, bool)>,
-    status: String,
+    session: Session,
     choices: Vec<(String, String)>,
     tab: Tab,
-    effect: Effect,
     started: Instant,
-    effect_dirty: bool,
-    effect_color: EffectColor,
-    effect_color_dirty: bool,
     custom: Vec<u32>,
     picker: ColorPicker,
-    orig_keys: Vec<Key>,
-    connected: bool,
     layout: Option<usize>,
-    profiles: Vec<String>,
-    active_profile: Option<String>,
     /// Name being typed for a new profile (None = not naming).
     naming: Option<String>,
     name_focus: FocusHandle,
 }
 
-/// Where named profiles live, next to the default config file.
-fn profiles_dir(config: &std::path::Path) -> PathBuf {
-    config
-        .parent()
-        .map(|p| p.join("profiles"))
-        .unwrap_or_else(|| PathBuf::from("profiles"))
-}
-
-fn list_profiles(dir: &std::path::Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            (p.extension()? == "toml").then(|| p.file_stem()?.to_str().map(str::to_owned))?
-        })
-        .collect();
-    v.sort();
-    v
-}
-
 impl Configurator {
     fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
-        let (keys, status) = match std::fs::read_to_string(&path).map(|s| parse_config(&s)) {
-            Ok(Ok(k)) => (k, format!("Loaded {}", path.display())),
-            Ok(Err(e)) => (
-                parse_config(DEFAULT_CONFIG).expect("bundled default config"),
-                format!(
-                    "Invalid config ({}): {e:#}; showing bundled defaults",
-                    path.display()
-                ),
-            ),
-            Err(e) => (
-                parse_config(DEFAULT_CONFIG).expect("bundled default config"),
-                format!(
-                    "Could not read {}: {e}; showing bundled defaults",
-                    path.display()
-                ),
-            ),
-        };
         let mut s = Self {
-            connected: false,
-            layout: None,
-            profiles: list_profiles(&profiles_dir(&path)),
-            active_profile: None,
-            naming: None,
-            name_focus: cx.focus_handle(),
-            keys,
-            selected: None,
-            path,
-            status,
-            battery: None,
+            session: Session::new(path, Box::new(connect)),
             choices: choices(),
             tab: if std::env::var_os("AULA_TAB_LIGHTING").is_some() {
                 Tab::Lighting
             } else {
                 Tab::Keys
             },
-            effect: Effect::Off,
             started: Instant::now(),
-            effect_dirty: false,
-            effect_color: EffectColor {
-                color: Color::create(255, 255, 255),
-                rainbow: true,
-            },
-            effect_color_dirty: false,
             custom: Vec::new(),
             picker: ColorPicker::default(),
-            orig_keys: Vec::new(),
+            layout: None,
+            naming: None,
+            name_focus: cx.focus_handle(),
         };
-        s.orig_keys = s.keys.clone();
-        s.refresh_device();
-        if s.connected {
-            // The keyboard is the source of truth: show what it is actually doing.
-            let fallback = std::mem::take(&mut s.status);
-            s.read_from_keyboard();
-            if s.status.starts_with("Read failed") {
-                s.status = fallback;
-            } else {
-                s.status = "Loaded current keymap + colours from keyboard".into();
-            }
-        }
+        s.sync_picker();
         s
     }
 
@@ -480,16 +403,16 @@ impl Configurator {
     }
 
     fn editing_effect_color(&self) -> bool {
-        self.tab == Tab::Lighting && self.effect.supports_color()
+        self.tab == Tab::Lighting && self.session.effect.supports_color()
     }
 
     fn edited_color(&self) -> Option<(u8, u8, u8)> {
         let c = if self.editing_effect_color() {
-            &self.effect_color.color
-        } else if self.tab == Tab::Lighting && self.effect != Effect::Custom {
+            &self.session.effect_color.color
+        } else if self.tab == Tab::Lighting && self.session.effect != Effect::Custom {
             return None;
         } else {
-            &self.keys.get(self.selected?)?.color
+            &self.session.keys.get(self.session.selected?)?.color
         };
         Some((c.r, c.g, c.b))
     }
@@ -502,20 +425,20 @@ impl Configurator {
 
     fn set_edited_color(&mut self, color: Color) {
         if self.editing_effect_color() {
-            self.effect_color.color = color;
-            self.effect_color.rainbow = false;
-            self.effect_color_dirty = true;
-            self.effect_dirty = true;
-            self.status =
+            self.session.effect_color.color = color;
+            self.session.effect_color.rainbow = false;
+            self.session.effect_color_dirty = true;
+            self.session.effect_dirty = true;
+            self.session.status =
                 "Effect colour edited: Apply uses this colour for all reacting keys".into();
-        } else if let Some(i) = self.selected {
-            if self.tab == Tab::Lighting && self.effect != Effect::Custom {
+        } else if let Some(i) = self.session.selected {
+            if self.tab == Tab::Lighting && self.session.effect != Effect::Custom {
                 return;
             }
-            self.keys[i].color = color;
-            self.effect = Effect::Custom;
-            self.effect_dirty = true;
-            self.status = "Colour edited: Apply enables Custom per-key lighting".into();
+            self.session.keys[i].color = color;
+            self.session.effect = Effect::Custom;
+            self.session.effect_dirty = true;
+            self.session.status = "Colour edited: Apply enables Custom per-key lighting".into();
         }
     }
 
@@ -543,253 +466,6 @@ impl Configurator {
             self.set_edited_color(Color::create(r, g, b));
             self.sync_picker();
         }
-    }
-
-    fn choose_effect(&mut self, effect: Effect) {
-        self.effect = effect;
-        if effect.supports_color() && !self.effect_color_dirty {
-            match connect().and_then(|d| d.get_effect_color(effect)) {
-                Ok(color) => self.effect_color = color,
-                Err(e) => self.status = format!("Could not read effect colour: {e:#}"),
-            }
-        }
-        self.effect_dirty = true;
-        self.sync_picker();
-    }
-
-    /// Re-read battery and (unless you have an unapplied choice) the current lighting effect.
-    fn refresh_device(&mut self) {
-        let Ok(d) = connect() else {
-            self.battery = None;
-            self.connected = false;
-            return;
-        };
-        self.connected = true;
-        self.battery = d.fetch_battery().ok().map(|b| (b.level, b.charging));
-        if !self.effect_dirty {
-            if let Ok(info) = d.get_basic_info() {
-                self.effect = info.light_mode;
-                if self.effect.supports_color() {
-                    if let Ok(color) = d.get_effect_color(self.effect) {
-                        self.effect_color = color;
-                    }
-                }
-                self.sync_picker();
-            }
-        }
-    }
-
-    /// File that Save/Reload act on: the active profile, else the default config.
-    fn current_path(&self) -> PathBuf {
-        match &self.active_profile {
-            Some(n) => profiles_dir(&self.path).join(format!("{n}.toml")),
-            None => self.path.clone(),
-        }
-    }
-
-    fn write_to(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let color = self
-            .effect
-            .supports_color()
-            .then(|| self.effect_color.clone());
-        let s = serialize_profile_with_color(&self.keys, Some(self.effect as u16), color)?;
-        Ok(std::fs::write(path, s)?)
-    }
-
-    fn save(&mut self) {
-        let path = self.current_path();
-        self.status = match self.write_to(&path) {
-            Ok(()) => format!("Saved {}", path.display()),
-            Err(e) => format!("Save failed: {e}"),
-        };
-    }
-
-    /// Discard unsaved edits: re-read the current file from disk and re-check the keyboard.
-    fn reload(&mut self) {
-        let path = self.current_path();
-        self.refresh_profiles();
-        match std::fs::read_to_string(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|s| parse_profile(&s))
-        {
-            Ok(p) => {
-                self.keys = p.keys;
-                if let Some(e) = p.effect.and_then(|e| Effect::try_from(e).ok()) {
-                    self.effect = e;
-                    self.effect_dirty = true;
-                }
-                self.effect_color_dirty = p.effect_color.is_some();
-                if let Some(color) = p.effect_color {
-                    self.effect_color = color;
-                }
-                self.selected = None;
-                self.sync_picker();
-                self.refresh_device();
-                self.status = format!("Reloaded {}", path.display());
-            }
-            Err(e) => {
-                self.refresh_device();
-                self.status = format!("Reload failed ({}): {e:#}", path.display());
-            }
-        }
-    }
-
-    fn refresh_profiles(&mut self) {
-        self.profiles = list_profiles(&profiles_dir(&self.path));
-    }
-
-    fn load_profile(&mut self, name: &str) {
-        let path = profiles_dir(&self.path).join(format!("{name}.toml"));
-        match std::fs::read_to_string(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|s| parse_profile(&s))
-        {
-            Ok(p) => {
-                self.keys = p.keys;
-                if let Some(e) = p.effect.and_then(|e| Effect::try_from(e).ok()) {
-                    self.effect = e;
-                    self.effect_dirty = true;
-                }
-                self.effect_color_dirty = p.effect_color.is_some();
-                if let Some(color) = p.effect_color {
-                    self.effect_color = color;
-                }
-                self.sync_picker();
-                // everything differs from the keyboard until applied
-                self.orig_keys.clear();
-                self.active_profile = Some(name.to_string());
-                self.selected = None;
-                self.status = format!("Loaded profile \"{name}\": press Apply to send it");
-            }
-            Err(e) => self.status = format!("Could not load profile \"{name}\": {e:#}"),
-        }
-    }
-
-    fn create_profile(&mut self, raw: &str) {
-        let name: String = raw
-            .trim()
-            .chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-            .collect();
-        let name = if name.is_empty() {
-            format!("Profile {}", self.profiles.len() + 1)
-        } else {
-            name
-        };
-        let path = profiles_dir(&self.path).join(format!("{name}.toml"));
-        self.status = match self.write_to(&path) {
-            Ok(()) => {
-                self.active_profile = Some(name.clone());
-                self.refresh_profiles();
-                format!("Saved profile \"{name}\"")
-            }
-            Err(e) => format!("Could not save profile: {e}"),
-        };
-    }
-
-    fn delete_profile(&mut self) {
-        let Some(name) = self.active_profile.take() else {
-            return;
-        };
-        let path = profiles_dir(&self.path).join(format!("{name}.toml"));
-        self.status = match std::fs::remove_file(&path) {
-            Ok(()) => format!("Deleted profile \"{name}\""),
-            Err(e) => format!("Could not delete profile: {e}"),
-        };
-        self.refresh_profiles();
-    }
-
-    /// Switch the key codes to a preset layout, keeping each key's colour.
-    fn apply_layout(&mut self, preset: &str) {
-        let Ok(p) = parse_config(preset) else { return };
-        for k in &mut self.keys {
-            if let Some(src) = p.iter().find(|s| s.light_pos == k.light_pos) {
-                k.value = src.value.clone();
-                k.name = src.name.clone();
-            }
-        }
-        self.status = "Layout changed: press Apply to send it".into();
-    }
-
-    /// Write only what was edited: key codes, per-key colours and/or the lighting effect.
-    fn apply(&mut self) {
-        let keys = self.keys.clone();
-        if let Err(e) = validate_keys(&keys) {
-            self.status = format!("Apply failed: {e:#}");
-            return;
-        }
-        let changed = |f: &dyn Fn(&Key, &Key) -> bool| {
-            keys.iter().any(|k| {
-                self.orig_keys
-                    .iter()
-                    .find(|o| o.light_pos == k.light_pos)
-                    .is_none_or(|o| f(k, o))
-            })
-        };
-        let keys_changed = changed(&|k, o| k.value != o.value);
-        let colours_changed = changed(&|k, o| k.color != o.color);
-        let effect_changed = self.effect_dirty;
-        if !(keys_changed || colours_changed || effect_changed) {
-            self.status = "Nothing to apply: no edits since load or last apply".into();
-            return;
-        }
-        let effect = self.effect;
-        let effect_color = self.effect_color.clone();
-        self.status = match connect().and_then(|d| {
-            if keys_changed {
-                d.set_keys(KeyLayer::Normal, &keys)?;
-            }
-            if colours_changed {
-                d.set_custom_light(&keys)?;
-            }
-            if effect_changed {
-                if effect.supports_color() {
-                    d.set_effect_color(effect, &effect_color)?;
-                } else {
-                    d.set_light_mode(effect)?;
-                }
-            }
-            Ok(())
-        }) {
-            Ok(()) => {
-                self.orig_keys = keys;
-                self.effect_dirty = false;
-                self.effect_color_dirty = false;
-                format!(
-                    "Applied: {}",
-                    [
-                        keys_changed.then_some("keys"),
-                        effect_changed.then_some("effect"),
-                        colours_changed.then_some("per-key colours"),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                )
-            }
-            Err(e) => format!("Apply failed: {e:#}"),
-        };
-    }
-
-    fn read_from_keyboard(&mut self) {
-        let names = self.keys.clone();
-        self.status =
-            match connect().and_then(|d| d.fetch_keys_layer(KeyLayer::Normal, &[], &names)) {
-                Ok(k) => {
-                    self.keys = k;
-                    self.orig_keys = self.keys.clone();
-                    self.effect_dirty = false;
-                    self.effect_color_dirty = false;
-                    self.refresh_device();
-                    self.selected = None;
-                    "Read keymap + colours from keyboard".into()
-                }
-                Err(e) => format!("Read failed: {e}"),
-            };
     }
 }
 
@@ -871,7 +547,7 @@ impl Render for Configurator {
                 match cell {
                     Cell::Gap(w) => x += w,
                     Cell::K(lp, w) => {
-                        if let Some(i) = self.keys.iter().position(|k| k.light_pos == *lp) {
+                        if let Some(i) = self.session.keys.iter().position(|k| k.light_pos == *lp) {
                             placed.push((i, x, r as f32, *w));
                         }
                         x += w;
@@ -881,22 +557,22 @@ impl Render for Configurator {
             max_x = max_x.max(x);
         }
         // Matrix positions with no physical key on this ANSI board (e.g. the ISO `#` and `<>`
-        // slots) are kept in `self.keys` so Apply writes them back unchanged, but not drawn.
+        // slots) are kept in `session.keys` so Apply writes them back unchanged, but not drawn.
         let rows = 6.0 + FUNCTION_ROW_GAP;
         let mut board = div().relative().w(px(max_x * U)).h(px(rows * U));
         let lighting = self.tab == Tab::Lighting;
         for (i, px_x, px_y, kw) in placed {
-            let k = &self.keys[i];
+            let k = &self.session.keys[i];
             let c = &k.color;
-            let base = if lighting && self.effect.supports_color() {
-                if self.effect_color.rainbow {
+            let base = if lighting && self.session.effect.supports_color() {
+                if self.session.effect_color.rainbow {
                     hsv(
                         self.started.elapsed().as_secs_f32() * 80.0 + px_x * 15.0,
                         1.0,
                         1.0,
                     )
                 } else {
-                    let c = &self.effect_color.color;
+                    let c = &self.session.effect_color.color;
                     (c.r, c.g, c.b)
                 }
             } else {
@@ -904,7 +580,7 @@ impl Render for Configurator {
             };
             let (lr, lg, lb) = if lighting {
                 preview(
-                    self.effect,
+                    self.session.effect,
                     px_x,
                     px_y,
                     self.started.elapsed().as_secs_f32(),
@@ -914,9 +590,9 @@ impl Render for Configurator {
                 base
             };
             let (lr, lg, lb) = if lighting
-                && self.effect.supports_color()
-                && !self.effect_color.rainbow
-                && !matches!(self.effect, Effect::Reaction)
+                && self.session.effect.supports_color()
+                && !self.session.effect_color.rainbow
+                && !matches!(self.session.effect, Effect::Reaction)
             {
                 let brightness = lr.max(lg).max(lb) as f32 / 255.0;
                 (
@@ -932,7 +608,7 @@ impl Render for Configurator {
                 .label_for(&k.value)
                 .unwrap_or(&k.name)
                 .replace("滚轮", "Knob");
-            let selected = self.selected == Some(i);
+            let selected = self.session.selected == Some(i);
             let is_knob = k.light_pos == 84;
             let lit = lr.max(lg).max(lb) > 24;
             // keycap face picks up a little of the LED colour while previewing lighting
@@ -1001,7 +677,7 @@ impl Render for Configurator {
                         .bg(rgb(led_val)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(i);
+                    this.session.selected = Some(i);
                     this.sync_picker();
                     cx.notify();
                 })),
@@ -1017,21 +693,21 @@ impl Render for Configurator {
                 b = b.child(section("Effect colour (all keys)"))
                     .child(div().flex().gap_2().children([(false, "Single colour"), (true, "Rainbow")].into_iter().map(|(rainbow, label)| {
                         small_button(("effect-colour-mode", usize::from(rainbow)), label)
-                            .bg(rgb(if self.effect_color.rainbow == rainbow { 0x16233d } else { SURFACE }))
+                            .bg(rgb(if self.session.effect_color.rainbow == rainbow { 0x16233d } else { SURFACE }))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.effect_color.rainbow = rainbow;
-                                this.effect_color_dirty = true;
-                                this.effect_dirty = true;
-                                this.status = "Effect colour mode edited: press Apply".into();
+                                this.session.effect_color.rainbow = rainbow;
+                                this.session.effect_color_dirty = true;
+                                this.session.effect_dirty = true;
+                                this.session.status = "Effect colour mode edited: press Apply".into();
                                 cx.notify();
                             }))
                     })))
                     .child(div().text_xs().text_color(rgb(MUTED_FG)).child("Choose a colour for the effect, or Rainbow. The custom per-key colours are kept."));
-            } else if self.tab == Tab::Lighting && self.effect != Effect::Custom {
+            } else if self.tab == Tab::Lighting && self.session.effect != Effect::Custom {
                 b = b.child(div().text_sm().text_color(rgb(MUTED_FG)).child("This effect uses its own firmware colours. Choose Custom to edit individual keys."));
             }
             match sel_color {
-                None if self.tab != Tab::Lighting || self.effect == Effect::Custom => {
+                None if self.tab != Tab::Lighting || self.session.effect == Effect::Custom => {
                     b = b.child(
                         div()
                             .text_sm()
@@ -1143,8 +819,8 @@ impl Render for Configurator {
         };
 
         // ---- key function list ----
-        let function_block = self.selected.map(|i| {
-            let k = &self.keys[i];
+        let function_block = self.session.selected.map(|i| {
+            let k = &self.session.keys[i];
             div()
                 .flex()
                 .flex_col()
@@ -1192,8 +868,8 @@ impl Render for Configurator {
                                 .on_click(cx.listener({
                                     let val = val.clone();
                                     move |this, _, _, cx| {
-                                        if let Some(i) = this.selected {
-                                            this.keys[i].value = val.clone();
+                                        if let Some(i) = this.session.selected {
+                                            this.session.keys[i].value = val.clone();
                                         }
                                         cx.notify();
                                     }
@@ -1241,7 +917,7 @@ impl Render for Configurator {
         // ---- effect picker (Lighting tab): grouped tiles with a colour swatch ----
         let cur_name = EFFECTS
             .iter()
-            .find(|(e, _)| *e == self.effect)
+            .find(|(e, _)| *e == self.session.effect)
             .map_or("", |(_, n)| *n);
         let mut effects_card = card().w_full().flex().flex_col().gap_4().child(
             div()
@@ -1260,17 +936,17 @@ impl Render for Configurator {
                         .px_2()
                         .rounded_full()
                         .text_xs()
-                        .text_color(rgb(if self.effect_dirty {
+                        .text_color(rgb(if self.session.effect_dirty {
                             0xfbbf24
                         } else {
                             0x4ade80
                         }))
-                        .bg(rgb(if self.effect_dirty {
+                        .bg(rgb(if self.session.effect_dirty {
                             0x3a2a0d
                         } else {
                             0x133324
                         }))
-                        .child(if self.effect_dirty {
+                        .child(if self.session.effect_dirty {
                             "not applied"
                         } else {
                             "on keyboard"
@@ -1286,7 +962,7 @@ impl Render for Configurator {
                         .gap_2()
                         .children(members.iter().map(|&ei| {
                             let (eff, name) = EFFECTS[ei];
-                            let on = self.effect == eff;
+                            let on = self.session.effect == eff;
                             div()
                                 .id(("effect", gi * 100 + ei))
                                 .h(px(52.0))
@@ -1304,7 +980,8 @@ impl Render for Configurator {
                                 .cursor_pointer()
                                 .child(name)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose_effect(eff);
+                                    this.session.choose_effect(eff);
+                                    this.sync_picker();
                                     cx.notify();
                                 }))
                         })),
@@ -1383,7 +1060,7 @@ impl Render for Configurator {
                     .text_sm()
                     .text_color(rgb(MUTED_FG))
                     .child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT)))
-                    .child(self.status.clone()),
+                    .child(self.session.status.clone()),
             )
     }
 }
@@ -1408,7 +1085,7 @@ impl Configurator {
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED_FG))
-                            .child(self.path.display().to_string()),
+                            .child(self.session.path.display().to_string()),
                     )
                     .child(
                         div().flex().gap_1().mt_2().children(
@@ -1457,19 +1134,21 @@ impl Configurator {
                             .text_color(rgb(MUTED_FG))
                             .hover(|s| s.bg(rgb(SURFACE)))
                             .cursor_pointer()
-                            .child(
-                                div()
-                                    .size(px(8.0))
-                                    .rounded_full()
-                                    .bg(rgb(if self.connected { 0x22c55e } else { 0x71717a })),
-                            )
-                            .child(if self.connected {
+                            .child(div().size(px(8.0)).rounded_full().bg(rgb(
+                                if self.session.connected {
+                                    0x22c55e
+                                } else {
+                                    0x71717a
+                                },
+                            )))
+                            .child(if self.session.connected {
                                 "Connected (USB)"
                             } else {
                                 "Not connected"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_device();
+                                this.session.refresh_device();
+                                this.sync_picker();
                                 cx.notify();
                             })),
                     )
@@ -1488,13 +1167,14 @@ impl Configurator {
                             .text_color(rgb(MUTED_FG))
                             .hover(|s| s.bg(rgb(SURFACE)))
                             .cursor_pointer()
-                            .child(match self.battery {
+                            .child(match self.session.battery {
                                 Some((lvl, true)) => format!("\u{26a1} {lvl}%"),
                                 Some((lvl, false)) => format!("Battery {lvl}%"),
                                 None => "Battery n/a".to_string(),
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_device();
+                                this.session.refresh_device();
+                                this.sync_picker();
                                 cx.notify();
                             })),
                     )
@@ -1505,28 +1185,31 @@ impl Configurator {
                             .child(
                                 button("reload", "Reload", Variant::Blue).on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.reload();
+                                        this.session.reload();
+                                        this.sync_picker();
                                         cx.notify();
                                     },
                                 )),
                             )
                             .child(button("save", "Save", Variant::Green).on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    this.save();
+                                    this.session.save();
                                     cx.notify();
                                 },
                             )))
                             .child(
                                 button("read", "Read from keyboard", Variant::Amber).on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        this.read_from_keyboard();
+                                        this.session.read_from_keyboard();
+                                        this.sync_picker();
                                         cx.notify();
                                     }),
                                 ),
                             )
                             .child(button("apply", "Apply", Variant::Primary).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    this.apply();
+                                    this.session.apply();
+                                    this.sync_picker();
                                     cx.notify();
                                 }),
                             )),
@@ -1563,23 +1246,24 @@ impl Configurator {
                 Self::item(
                     ("profile", usize::MAX),
                     "Default",
-                    self.active_profile.is_none(),
+                    self.session.active_profile.is_none(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_profile = None;
-                    this.reload();
+                    this.session.load_default();
+                    this.sync_picker();
                     cx.notify();
                 })),
             )
-            .children(self.profiles.iter().enumerate().map(|(pi, name)| {
+            .children(self.session.profiles.iter().enumerate().map(|(pi, name)| {
                 let n = name.clone();
                 Self::item(
                     ("profile", pi),
                     name,
-                    self.active_profile.as_deref() == Some(name),
+                    self.session.active_profile.as_deref() == Some(name),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.load_profile(&n);
+                    this.session.load_profile(&n);
+                    this.sync_picker();
                     cx.notify();
                 }))
             }));
@@ -1595,7 +1279,7 @@ impl Configurator {
                         match ev.keystroke.key.as_str() {
                             "enter" => {
                                 let name = this.naming.take().unwrap_or_default();
-                                this.create_profile(&name);
+                                this.session.create_profile(&name);
                             }
                             "escape" => this.naming = None,
                             "backspace" => {
@@ -1634,11 +1318,11 @@ impl Configurator {
                 )),
             ),
         };
-        if self.active_profile.is_some() {
+        if self.session.active_profile.is_some() {
             profiles = profiles.child(
                 Self::item(("profile-del", 0), "Delete this profile", false).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.delete_profile();
+                        this.session.delete_profile();
                         cx.notify();
                     },
                 )),
@@ -1668,7 +1352,7 @@ impl Configurator {
                         Self::item(("layout", li), name, self.layout == Some(li)).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.layout = Some(li);
-                                this.apply_layout(preset);
+                                this.session.apply_layout(preset);
                                 cx.notify();
                             }),
                         )
@@ -1730,7 +1414,7 @@ fn main() {
                             .await;
                         let alive = this.update(cx, |s: &mut Configurator, cx| {
                             if s.tab == Tab::Lighting
-                                && !matches!(s.effect, Effect::Custom | Effect::Off)
+                                && !matches!(s.session.effect, Effect::Custom | Effect::Off)
                             {
                                 cx.notify();
                             }
